@@ -1,0 +1,39 @@
+{
+  "url": "https://github.com/vllm-project/vllm-ascend.git",
+  "commit": "ae56f4084158b0afbda7f49ff32be1220a13fff3",
+  "groups": [
+    "csrc/moe/swiglu_group_quant",
+    "csrc/moe/moe_gating_top_k_hash"
+  ],
+  "files": {
+    "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "csrc/moe/moe_gating_top_k_hash/CMakeLists.txt": "716dd07dd44379e61a2c5b2cf77b7d131fb7596847706b04d70c17c18c72b684",
+    "csrc/moe/moe_gating_top_k_hash/op_host/CMakeLists.txt": "758ce609660e83c7c209e072a4f187646758ee9f1aa95fffc6fbe9e0994216ec",
+    "csrc/moe/moe_gating_top_k_hash/op_host/moe_gating_top_k_hash_def.cpp": "02a300a9bcef0913ff8f24939545d5a916328bf60c69bd544b115b220d20021c",
+    "csrc/moe/moe_gating_top_k_hash/op_host/moe_gating_top_k_hash_proto.cpp": "41d4134a2758585b231f3c45301c6e2d5aae7deca33e2d3bb83843bbd2d45cc6",
+    "csrc/moe/moe_gating_top_k_hash/op_host/moe_gating_top_k_hash_tiling.cpp": "da0190da80f47e7fd2b54261d6b9ccdf3df5a24b141a908985f743b4a7a5fa09",
+    "csrc/moe/moe_gating_top_k_hash/op_host/moe_gating_top_k_hash_tiling.h": "52aaeaeb10d0b9093b402af1d5ebc0de2db41c8007e9c8bf4f5de9825c77b6ba",
+    "csrc/moe/moe_gating_top_k_hash/op_host/moe_gating_top_k_hash_tiling_arch35.h": "af36e4a691fee4e5e6c74f49a783b1dc90638e93ba20717b2a6b10d2e6501c45",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/arch35/common.h": "f35c6ed53bda32d9ea8b51370e2dbaa2dbbd6badb26e26585187e138eb58c201",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/arch35/moe_gating_top_k_hash_regbase.h": "90407af0d524c79c30a98e9fd1b86a76b0d2f4842de918b3af6f54edcdbe5572",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/common.h": "bd698053e60bf21d0a860d0c7a9c0c01c1c2a22ea545d4f9a3adc1c6edd87ae0",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/common_regbase.h": "f35c6ed53bda32d9ea8b51370e2dbaa2dbbd6badb26e26585187e138eb58c201",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/moe_gating_top_k_hash.cpp": "c68c0626418c0d60f17f851b99078aa26c5a86f3058fd9000e6d9b832876ce1c",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/moe_gating_top_k_hash_e_k_fullload.h": "aa268eb062780800481926e4e4de330ff5e7cae7b4c5cdfe072208e686d1d02a",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/moe_gating_top_k_hash_eplb_map.h": "6c8bb5a5c1e44f91ca4f7ac0f7d9a5bc4cc4b88e6a88ddf8d7ceddcacd9ac048",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/moe_gating_top_k_hash_generalized.h": "f04bf77e7f0081c4fe8b121b7d929b3c8ff12f85169e04091755349b50fc5128",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/moe_gating_top_k_hash_regbase.h": "0d6c215a4dd530418db4a0230a30cc01784bdc49ac2600d193bce32ba5ac3805",
+    "csrc/moe/moe_gating_top_k_hash/op_kernel/moe_gating_top_k_hash_without_group.h": "0e72116cf411834c7beb52c3ee1347f233b45a5ecee428f7b67684a3a9c41d22",
+    "csrc/moe/swiglu_group_quant/CMakeLists.txt": "716dd07dd44379e61a2c5b2cf77b7d131fb7596847706b04d70c17c18c72b684",
+    "csrc/moe/swiglu_group_quant/op_host/CMakeLists.txt": "32c553ec25da0fae68061ef422160f6111130493ff6b892d8c78799f1e55c241",
+    "csrc/moe/swiglu_group_quant/op_host/swiglu_group_quant_def.cpp": "f01320795762fe0d333d69fcfe1b4d70b52797c1b51c71fcd07e89ab7f3141f3",
+    "csrc/moe/swiglu_group_quant/op_host/swiglu_group_quant_proto.cpp": "11463a302da8c5dca7b82c8ad39d3886075537a36c017e6c1341ef7b70751379",
+    "csrc/moe/swiglu_group_quant/op_host/swiglu_group_quant_tiling.cpp": "01dc02150368006b22348103669a64ba4574522657b586c711b26f5f992f3b8f",
+    "csrc/moe/swiglu_group_quant/op_host/swiglu_group_quant_tiling.h": "ce84d6de19edcd1266e44ff53bf59f520aa07cb710b98782603d039c8b24caf2",
+    "csrc/moe/swiglu_group_quant/op_kernel/swiglu_fp8_quant_per_token.h": "4365a93e2a3b799429884ee26886f2eaf350d8fa87b38b353c1cdaed821071d9",
+    "csrc/moe/swiglu_group_quant/op_kernel/swiglu_group_quant.cpp": "92a13da93a2bb3a7ddb87c920154c931cac9da94612ba8d6b1dfb63e62558267",
+    "csrc/moe/swiglu_group_quant/op_kernel/swiglu_group_quant_base.h": "f47a9b3fd1b3fe0660b68d50fd590671c33eb096c1cbf26fa7e3228c53d54666",
+    "csrc/moe/swiglu_group_quant/op_kernel/swiglu_group_quant_perf.h": "4578b4bbf838cdec3f21f53ff160a1e58a9f8d6ae7c745e2750cdcb2b3b7b694",
+    "csrc/moe/swiglu_group_quant/op_kernel/swiglu_mx_quant_perf.h": "39b780f94098245b5fbb2f92a7c4043fd2dd9e69661952c72e907b5705a731d9"
+  }
+}

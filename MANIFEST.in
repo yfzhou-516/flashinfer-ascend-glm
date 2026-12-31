@@ -1,0 +1,15 @@
+recursive-include v5_4/operators *
+recursive-include v5_4/catlass_dsl *
+recursive-include csrc CMakeLists.txt *.cmake *.json *.h *.inc *.cpp *.py
+exclude csrc/stable/generated.inc
+include csrc/stable/LICENSE csrc/stable/torch_stable_abi/LICENSE csrc/stable/torch_stable_abi/MANIFEST.sha256
+include LICENSE
+recursive-include common/python *.py
+recursive-include common/bindings *.py
+recursive-include v5_3_flash/python *.py
+recursive-include v5_4/python *.py
+global-exclude *.o *.so *.so.* *.a *.run *.log *.pyc *.pyo
+prune 3rdparty
+prune packages
+prune flashinfer/data/op_packages
+prune flashinfer/data/aclnn

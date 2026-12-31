@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flashinfer-ascend-glm"
+version = "0.1.0.dev0"
+description = "FlashInfer-Ascend: GLM operators for Ascend NPU"
+readme = "README.md"
+license = {file = "LICENSE"}
+# The sources themselves parse on 3.9, but no release is usable without Torch,
+# and Torch has required 3.10 since 2.9. Claiming 3.9 only lets pip install a
+# package onto an interpreter that can never acquire its runtime.
+requires-python = ">=3.10"
+authors = [{name = "FlashInfer-Ascend Contributors"}]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+catlass-dsl = ["ascend-catlass==2.3.0"]
+test = ["pytest", "numpy", "torch"]
+
+[tool.setuptools]
+license-files = ["LICENSE"]
+
+[tool.setuptools.packages.find]
+include = ["flashinfer*"]
+
+[tool.setuptools.package-data]
+flashinfer = ["data/*.json", "data/kernels/*.json", "tuning/data/manifest.json", "tuning/data/*/measurements.sqlite3"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "v5_4/tests"]
+markers = [
+  "real_compile: invokes a real compiler or builds/loads real compiled artifacts on disk (including JIT compilation on cache misses)",
+  "requires_soc(*models): device execution validated only for the listed canonical SoC targets",
+]

@@ -1,0 +1,1555 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+#include "pool_key_indexer_tiling.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <numeric>
+#include "platform/soc_spec.h"
+#include "register/op_impl_registry.h"
+#include "../op_kernel/pool_key_indexer_template_tiling_key.h"
+
+using namespace ge;
+namespace optiling {
+
+// ValueDepend 输入的 host 可见性判断: GetData() 对 device tensor 返回 device
+// 地址(host 解引用段错误); 仅 kOnHost/kFollowing 可读, 其余由 kernel 从 GM 读值
+static bool IsHostVisibleValue(const gert::Tensor* tensor)
+{
+    if (tensor == nullptr) {
+        return false;
+    }
+    const auto placement = tensor->GetPlacement();
+    return (placement == gert::kOnHost) || (placement == gert::kFollowing);
+}
+
+static uint32_t AlignUp(uint32_t val, uint32_t align)
+{
+    return (align == 0) ? val : (val + align - 1) / align * align;
+}
+
+static uint32_t CeilDiv(uint32_t a, uint32_t b)
+{
+    return (b == 0) ? 0 : (a + b - 1) / b;
+}
+
+static uint64_t RoundUp64(uint64_t val, uint64_t align)
+{
+    return (align == 0) ? val : (val + align - 1) / align * align;
+}
+
+ge::graphStatus PoolKeyIndexerTiling::ParseAndCheckParams(PoolKeyIndexerTilingInfo& info)
+{
+    auto attrs = context_->GetAttrs();
+    OP_CHECK_NULL_WITH_CONTEXT(context_, attrs);
+
+    const int64_t* topkPtr = attrs->GetInt(PKI_ATTR_TOPK);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, topkPtr);
+    int64_t topkVal = *topkPtr;
+    bool topkValid = (topkVal >= 1 && topkVal <= 2048) || topkVal == 3072 || topkVal == 4096 || topkVal == 5120 ||
+                     topkVal == 6144 || topkVal == 7168 || topkVal == 8192;
+    OP_CHECK_IF(!topkValid,
+                OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "topk", std::to_string(topkVal),
+                                          "in [1, 2048] or one of {3072, 4096, 5120, 6144, 7168, 8192}"),
+                return ge::GRAPH_FAILED);
+    info.topk = static_cast<uint32_t>(topkVal);
+
+    const int64_t* poolSizePtr = attrs->GetInt(PKI_ATTR_POOL_SIZE);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, poolSizePtr);
+    int64_t poolSizeVal = *poolSizePtr;
+    OP_CHECK_IF(poolSizeVal < 1 || poolSizeVal > PKI_POOL_SIZE_LIMIT,
+                OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "pool_size", std::to_string(poolSizeVal),
+                                          "in [1, " + std::to_string(PKI_POOL_SIZE_LIMIT) + "]"),
+                return ge::GRAPH_FAILED);
+    info.poolSize = static_cast<uint32_t>(poolSizeVal);
+
+    const char* layoutQPtr = attrs->GetAttrPointer<char>(PKI_ATTR_LAYOUT_Q);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, layoutQPtr);
+    std::string layoutQStr(layoutQPtr);
+    if (layoutQStr == "BSND") {
+        info.layoutQ = PkiDataLayout::BSND;
+    } else if (layoutQStr == "TND") {
+        info.layoutQ = PkiDataLayout::TND;
+    } else {
+        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "layout_q", layoutQStr, "BSND or TND");
+        return ge::GRAPH_FAILED;
+    }
+
+    const char* layoutKPtr = attrs->GetAttrPointer<char>(PKI_ATTR_LAYOUT_K);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, layoutKPtr);
+    std::string layoutKStr(layoutKPtr);
+    if (layoutKStr == "BSND") {
+        info.layoutK = PkiDataLayout::BSND;
+    } else if (layoutKStr == "TND") {
+        info.layoutK = PkiDataLayout::TND;
+    } else if (layoutKStr == "PA_BBND") {
+        info.layoutK = PkiDataLayout::PA_BBND;
+        info.pageAttention = true;
+    } else {
+        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "layout_k", layoutKStr, "BSND, TND or PA_BBND");
+        return ge::GRAPH_FAILED;
+    }
+
+    // ---- 1. layout_q and layout_k must match unless PA ----
+    if (!info.pageAttention && info.layoutQ != info.layoutK) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context_->GetNodeName(), "layout_q and layout_k",
+                                               layoutQStr + " and " + layoutKStr,
+                                               "layout_q and layout_k must match in non-PA scenario");
+        return ge::GRAPH_FAILED;
+    }
+
+    // ---- 2/3. act_seq / block_table presence rules ----
+    const gert::Tensor* actSeqQ = context_->GetOptionalInputTensor(PKI_ACTUAL_SEQ_Q_INDEX);
+    const gert::Tensor* actSeqK = context_->GetOptionalInputTensor(PKI_ACTUAL_SEQ_K_INDEX);
+    const gert::Tensor* blockTable = context_->GetOptionalInputTensor(PKI_BLOCK_TABLE_INDEX);
+
+    if (info.pageAttention) {
+        // PA scenario: actual_seq_k and block_table must be non-null
+        OP_CHECK_IF(actSeqK == nullptr, OP_LOGE(context_, "PA scenario, actual_seq_k must not be null"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(blockTable == nullptr, OP_LOGE(context_, "PA scenario, block_table must not be null"),
+                    return ge::GRAPH_FAILED);
+        if (info.layoutQ == PkiDataLayout::BSND) {
+            // PA + BSND: actual_seq_q must be null
+            OP_CHECK_IF(actSeqQ != nullptr, OP_LOGE(context_, "PA + BSND, actual_seq_q must be null"),
+                        return ge::GRAPH_FAILED);
+        } else {
+            // PA + TND: actual_seq_q must be non-null
+            OP_CHECK_IF(actSeqQ == nullptr, OP_LOGE(context_, "PA + TND, actual_seq_q must not be null"),
+                        return ge::GRAPH_FAILED);
+        }
+    } else {
+        // non-PA: block_table must be null
+        OP_CHECK_IF(blockTable != nullptr, OP_LOGE(context_, "non-PA scenario, block_table must be null"),
+                    return ge::GRAPH_FAILED);
+        if (info.layoutQ == PkiDataLayout::BSND) {
+            // BSND: actual_seq_q and actual_seq_k must be null
+            OP_CHECK_IF(actSeqQ != nullptr, OP_LOGE(context_, "BSND scenario, actual_seq_q must be null"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(actSeqK != nullptr, OP_LOGE(context_, "BSND scenario, actual_seq_k must be null"),
+                        return ge::GRAPH_FAILED);
+        } else {
+            // TND: actual_seq_q and actual_seq_k must be non-null
+            OP_CHECK_IF(actSeqQ == nullptr, OP_LOGE(context_, "TND scenario, actual_seq_q must not be null"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(actSeqK == nullptr, OP_LOGE(context_, "TND scenario, actual_seq_k must not be null"),
+                        return ge::GRAPH_FAILED);
+        }
+    }
+
+    const int64_t* maskModePtr = attrs->GetInt(PKI_ATTR_MASK_MODE);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, maskModePtr);
+    info.maskMode = static_cast<int32_t>(*maskModePtr);
+    if (info.maskMode != 0 && info.maskMode != 3) {
+        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "mask_mode", std::to_string(info.maskMode), "0 or 3");
+        return ge::GRAPH_FAILED;
+    }
+
+    const int64_t* quantModePtr = attrs->GetInt(PKI_ATTR_QUANT_MODE);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, quantModePtr);
+    info.quantMode = static_cast<int32_t>(*quantModePtr);
+    if (info.quantMode != -1 && info.quantMode != 0 && info.quantMode != 1 && info.quantMode != PKI_QUANT_INT8) {
+        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "quant_mode", std::to_string(info.quantMode),
+                                  "-1, 0, 1 or 2");
+        return ge::GRAPH_FAILED;
+    }
+
+    const bool* returnValuePtr = attrs->GetAttrPointer<bool>(PKI_ATTR_RETURN_VALUE);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, returnValuePtr);
+    info.returnValue = *returnValuePtr;
+
+    // sparse_indices_mode(索引输出布局模式): 0=legacy / 1=compact。
+    // aclnn 路径经 inner 全量原型恒写入(手写 V1 兼容签名固定传 0); 旧 GE 图的
+    // 运行时属性容器可能不含该项, 读取以 GetAttrNum + 判空双重守护, 缺省 legacy。
+    info.sparseIndicesMode = PKI_SPARSE_INDICES_MODE_LEGACY;
+    if (attrs->GetAttrNum() > PKI_ATTR_SPARSE_INDICES_MODE) {
+        const int64_t* modePtr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_SPARSE_INDICES_MODE);
+        if (modePtr != nullptr) {
+            if (*modePtr != static_cast<int64_t>(PKI_SPARSE_INDICES_MODE_LEGACY) &&
+                *modePtr != static_cast<int64_t>(PKI_SPARSE_INDICES_MODE_COMPACT)) {
+                OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_indices_mode",
+                                          std::to_string(static_cast<long>(*modePtr)), "0 (legacy) or 1 (compact)");
+                return ge::GRAPH_FAILED;
+            }
+            info.sparseIndicesMode = static_cast<uint32_t>(*modePtr);
+        }
+    }
+
+    // topk % poolSize == 0
+    if (info.poolSize == 0 || info.topk % info.poolSize != 0) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context_->GetNodeName(), "topk and pool_size",
+                                               std::to_string(info.topk) + " and " + std::to_string(info.poolSize),
+                                               "topk must be divisible by poolSize");
+        return ge::GRAPH_FAILED;
+    }
+    info.sparseCount = info.topk / info.poolSize;
+
+    // Parse shapes
+    const gert::StorageShape* queryShape = context_->GetInputShape(PKI_QUERY_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, queryShape);
+    const gert::StorageShape* keyShape = context_->GetInputShape(PKI_POOL_KEY_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, keyShape);
+
+    info.queryDtype = context_->GetInputDesc(PKI_QUERY_INDEX)->GetDataType();
+    info.keyDtype = context_->GetInputDesc(PKI_POOL_KEY_INDEX)->GetDataType();
+    info.weightsDtype = context_->GetInputDesc(PKI_WEIGHTS_INDEX)->GetDataType();
+
+    // ---- Required inputs non-null and non-empty ----
+    const gert::Tensor* queryTensor = context_->GetInputTensor(PKI_QUERY_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, queryTensor);
+    const gert::Tensor* poolKeyTensor = context_->GetInputTensor(PKI_POOL_KEY_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, poolKeyTensor);
+    const gert::Tensor* weightsTensor = context_->GetInputTensor(PKI_WEIGHTS_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, weightsTensor);
+    const gert::Tensor* poolTailKTensor = context_->GetInputTensor(PKI_POOL_TAIL_K_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, poolTailKTensor);
+    OP_CHECK_IF(queryShape->GetStorageShape().GetShapeSize() == 0,
+                OP_LOGE_FOR_INVALID_SHAPESIZE_WITH_REASON(context_->GetNodeName(), "query",
+                                                          std::to_string(queryShape->GetStorageShape().GetShapeSize()),
+                                                          "query must not be empty tensor"),
+                return ge::GRAPH_FAILED);
+    // pool_key 允许"0 池"空张量(BSND dim1=0 / TND·PA dim0=0): 全部有效 token 经
+    // pool_tail_k 表达(纯尾块), kernel 收尾通道不读 k 数据、只写 -1+尾索引。
+    // 其余空形态(如 N2/D 轴为 0)仍拒绝。
+    if (keyShape->GetStorageShape().GetShapeSize() == 0) {
+        const auto& ks = keyShape->GetStorageShape();
+        bool zeroPool = false;
+        if (info.pageAttention) {
+            zeroPool = (ks.GetDimNum() == 4) && (ks.GetDim(0) == 0);
+        } else if (info.layoutK == PkiDataLayout::TND) {
+            zeroPool = (ks.GetDimNum() == 3) && (ks.GetDim(0) == 0);
+        } else { // BSND
+            zeroPool = (ks.GetDimNum() == 4) && (ks.GetDim(1) == 0);
+        }
+        OP_CHECK_IF(!zeroPool,
+                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                        context_->GetNodeName(), "pool_key", Ops::Base::ToString(keyShape->GetStorageShape()),
+                        "empty pool_key must encode zero pools: BSND dim(1)=0 or TND/PA dim(0)=0"),
+                    return ge::GRAPH_FAILED);
+        keyZeroPool_ = true;
+    } else {
+        keyZeroPool_ = false;
+    }
+
+    // 捕获 pool_key 运行时 stride(0 轴非连续支持); 优先级: key_stride0 属性 >
+    // tiling context 运行时 stride(仅图模式填充, eager/aclnn 返回 nullptr)
+    auto keyStrides = context_->GetInputStride(PKI_POOL_KEY_INDEX);
+    if (keyStrides == nullptr) {
+        keyStrides = context_->GetDynamicInputStride(PKI_POOL_KEY_INDEX, 0);
+    }
+    if (keyStrides != nullptr && keyStrides->GetDimNum() > 0) {
+        for (size_t i = 0; i < keyStrides->GetDimNum(); i++) {
+            keyStridesVec_.push_back(keyStrides->GetStride(i));
+        }
+        // 图模式下属性与运行时 stride 同时存在, 必须一致(否则以错误来源寻址)
+        const int64_t* keyStride0Attr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_KEY_STRIDE0);
+        if (keyStride0Attr != nullptr && *keyStride0Attr >= 0 &&
+            keyStridesVec_[0] != static_cast<uint32_t>(*keyStride0Attr)) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                context_->GetNodeName(), "key_stride0 and key_stride",
+                std::to_string(*keyStride0Attr) + " and " + std::to_string(keyStridesVec_[0]),
+                "key_stride0 attr conflicts with runtime stride");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    // k_descale 运行时 stride 捕获(量化场景 PA 0 轴非连续, 与 pool_key 一一对应);
+    // 属性与运行时 stride 同时存在时必须一致
+    auto kDescaleStrides = context_->GetInputStride(PKI_K_DESCALE_INDEX);
+    if (kDescaleStrides == nullptr) {
+        kDescaleStrides = context_->GetDynamicInputStride(PKI_K_DESCALE_INDEX, 0);
+    }
+    if (kDescaleStrides != nullptr && kDescaleStrides->GetDimNum() > 0) {
+        for (size_t i = 0; i < kDescaleStrides->GetDimNum(); i++) {
+            keyDequantScaleStridesVec_.push_back(kDescaleStrides->GetStride(i));
+        }
+        const int64_t* kdsStride0Attr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_K_DESCALE_STRIDE0);
+        if (kdsStride0Attr != nullptr && *kdsStride0Attr >= 0 &&
+            keyDequantScaleStridesVec_[0] != static_cast<uint32_t>(*kdsStride0Attr)) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                context_->GetNodeName(), "k_descale_stride0 and k_descale_stride",
+                std::to_string(*kdsStride0Attr) + " and " + std::to_string(keyDequantScaleStridesVec_[0]),
+                "k_descale_stride0 attr conflicts with runtime stride");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    const gert::StorageShape* weightsShape = context_->GetInputShape(PKI_WEIGHTS_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, weightsShape);
+    OP_CHECK_IF(weightsShape->GetStorageShape().GetShapeSize() == 0,
+                OP_LOGE_FOR_INVALID_SHAPESIZE_WITH_REASON(
+                    context_->GetNodeName(), "weights", std::to_string(weightsShape->GetStorageShape().GetShapeSize()),
+                    "weights must not be empty tensor"),
+                return ge::GRAPH_FAILED);
+    const gert::StorageShape* poolTailKShape = context_->GetInputShape(PKI_POOL_TAIL_K_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context_, poolTailKShape);
+    OP_CHECK_IF(
+        poolTailKShape->GetStorageShape().GetShapeSize() == 0,
+        OP_LOGE_FOR_INVALID_SHAPESIZE_WITH_REASON(context_->GetNodeName(), "pool_tail_k",
+                                                  std::to_string(poolTailKShape->GetStorageShape().GetShapeSize()),
+                                                  "pool_tail_k must not be empty tensor"),
+        return ge::GRAPH_FAILED);
+
+    // ---- A2/A3 does not support FP8 (arch35 regbase family: 950 / 960DT / 960PR) ----
+    if (info.npuArch != NpuArch::DAV_3510 && info.npuArch != NpuArch::DAV_9201 && info.npuArch != NpuArch::DAV_9202 &&
+        info.queryDtype == ge::DT_FLOAT8_E4M3FN) {
+        OP_LOGE(context_, "FP8 is only supported on Ascend950 (DAV_3510) / Ascend960 (DAV_9201/DAV_9202)");
+        return ge::GRAPH_FAILED;
+    }
+
+    // ---- query / pool_key dtype must match ----
+    if (info.queryDtype != info.keyDtype) {
+        OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+            context_->GetNodeName(), "query and pool_key",
+            Ops::Base::ToString(info.queryDtype) + " and " + Ops::Base::ToString(info.keyDtype),
+            "query dtype must match pool_key dtype");
+        return ge::GRAPH_FAILED;
+    }
+
+    // ---- quantMode-driven dtype + descale validation ----
+    const gert::Tensor* qDescaleTensor = context_->GetOptionalInputTensor(PKI_Q_DESCALE_INDEX);
+    const gert::Tensor* kDescaleTensor = context_->GetOptionalInputTensor(PKI_K_DESCALE_INDEX);
+
+    // ---- FP8 量化仅 arch35 (Ascend 950 / Ascend 960) 支持: 架构门禁 ----
+    // arch22 (A2/A3) 硬件不支持 FP8, 必须在 tiling 层拒绝而非静默产出错误结果
+    if ((info.quantMode == PKI_QUANT_FP8_PER_TOKEN || info.quantMode == PKI_QUANT_MXFP8) &&
+        info.npuArch != NpuArch::DAV_3510 && info.npuArch != NpuArch::DAV_9201 && info.npuArch != NpuArch::DAV_9202) {
+        OP_LOGE(context_,
+                "quant_mode=%d is only supported on Ascend950/Ascend960 (DAV_3510/DAV_9201/DAV_9202), "
+                "current arch=%d",
+                info.quantMode, static_cast<int32_t>(info.npuArch));
+        return ge::GRAPH_FAILED;
+    }
+
+    if (info.quantMode == PKI_QUANT_NONE) {
+        // quantMode=-1: no quantization
+        // descale must be null
+        OP_CHECK_IF(qDescaleTensor != nullptr, OP_LOGE(context_, "quant_mode=-1, q_descale must be null"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(kDescaleTensor != nullptr, OP_LOGE(context_, "quant_mode=-1, k_descale must be null"),
+                    return ge::GRAPH_FAILED);
+        // q/k must be FP16 or BF16
+        OP_CHECK_IF(info.queryDtype != ge::DT_FLOAT16 && info.queryDtype != ge::DT_BF16,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "query", Ops::Base::ToString(info.queryDtype),
+                                              "FP16 or BF16"),
+                    return ge::GRAPH_FAILED);
+        // weights must match query
+        OP_CHECK_IF(info.weightsDtype != info.queryDtype,
+                    OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+                        context_->GetNodeName(), "weights and query",
+                        Ops::Base::ToString(info.weightsDtype) + " and " + Ops::Base::ToString(info.queryDtype),
+                        "weights dtype must match query dtype"),
+                    return ge::GRAPH_FAILED);
+    } else if (info.quantMode == PKI_QUANT_FP8_PER_TOKEN) {
+        // quantMode=0: FP8 per-token-head
+        // descale must be non-null
+        OP_CHECK_IF(qDescaleTensor == nullptr, OP_LOGE(context_, "quant_mode=0, q_descale must not be null"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(kDescaleTensor == nullptr, OP_LOGE(context_, "quant_mode=0, k_descale must not be null"),
+                    return ge::GRAPH_FAILED);
+        // q/k must be FP8_E4M3FN
+        OP_CHECK_IF(info.queryDtype != ge::DT_FLOAT8_E4M3FN,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "query", Ops::Base::ToString(info.queryDtype),
+                                              "FP8_E4M3FN"),
+                    return ge::GRAPH_FAILED);
+        // descale must be FLOAT
+        ge::DataType qScaleDtype = context_->GetOptionalInputDesc(PKI_Q_DESCALE_INDEX)->GetDataType();
+        ge::DataType kScaleDtype = context_->GetOptionalInputDesc(PKI_K_DESCALE_INDEX)->GetDataType();
+        OP_CHECK_IF(
+            qScaleDtype != ge::DT_FLOAT,
+            OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "q_descale", Ops::Base::ToString(qScaleDtype), "FLOAT"),
+            return ge::GRAPH_FAILED);
+        OP_CHECK_IF(
+            kScaleDtype != ge::DT_FLOAT,
+            OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "k_descale", Ops::Base::ToString(kScaleDtype), "FLOAT"),
+            return ge::GRAPH_FAILED);
+        // weights must be FP16 or BF16
+        OP_CHECK_IF(info.weightsDtype != ge::DT_FLOAT16 && info.weightsDtype != ge::DT_BF16,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "weights",
+                                              Ops::Base::ToString(info.weightsDtype), "FP16 or BF16"),
+                    return ge::GRAPH_FAILED);
+    } else if (info.quantMode == PKI_QUANT_MXFP8) {
+        // quantMode=1: mxFP8
+        // descale must be non-null
+        OP_CHECK_IF(qDescaleTensor == nullptr, OP_LOGE(context_, "quant_mode=1, q_descale must not be null"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(kDescaleTensor == nullptr, OP_LOGE(context_, "quant_mode=1, k_descale must not be null"),
+                    return ge::GRAPH_FAILED);
+        // q/k must be FP8_E4M3FN
+        OP_CHECK_IF(info.queryDtype != ge::DT_FLOAT8_E4M3FN,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "query", Ops::Base::ToString(info.queryDtype),
+                                              "FP8_E4M3FN"),
+                    return ge::GRAPH_FAILED);
+        // descale must be FLOAT8_E8M0
+        ge::DataType qScaleDtype = context_->GetOptionalInputDesc(PKI_Q_DESCALE_INDEX)->GetDataType();
+        ge::DataType kScaleDtype = context_->GetOptionalInputDesc(PKI_K_DESCALE_INDEX)->GetDataType();
+        OP_CHECK_IF(qScaleDtype != ge::DT_FLOAT8_E8M0,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "q_descale", Ops::Base::ToString(qScaleDtype),
+                                              "FLOAT8_E8M0"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(kScaleDtype != ge::DT_FLOAT8_E8M0,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "k_descale", Ops::Base::ToString(kScaleDtype),
+                                              "FLOAT8_E8M0"),
+                    return ge::GRAPH_FAILED);
+        // weights must be FP16 or BF16
+        OP_CHECK_IF(info.weightsDtype != ge::DT_FLOAT16 && info.weightsDtype != ge::DT_BF16,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "weights",
+                                              Ops::Base::ToString(info.weightsDtype), "FP16 or BF16"),
+                    return ge::GRAPH_FAILED);
+    } else if (info.quantMode == PKI_QUANT_INT8) {
+        // quantMode=2: int8 对称量化(q/k=INT8, descale=FP16, weights 仅 FP16)
+        // 三平台放开, 无架构门禁(spec dtype_policy.supported_combinations[0])
+        OP_CHECK_IF(qDescaleTensor == nullptr, OP_LOGE(context_, "quant_mode=2, q_descale must not be null"),
+                    return ge::GRAPH_FAILED);
+        // 0 池纯尾块(pool_key 池数为 0)时 k_descale 可缺省: kernel 不读取反量化系数。
+        // 判据用 keyZeroPool_(空张量形态校验处已置位): 此处 info.s2Size 尚未解析,
+        // 以"!=0"守护会恒假失效, 放正常场景漏传 k_descale 进 kernel 读空指针
+        OP_CHECK_IF(kDescaleTensor == nullptr && !keyZeroPool_,
+                    OP_LOGE(context_, "quant_mode=2, k_descale must not be null"), return ge::GRAPH_FAILED);
+        OP_CHECK_IF(
+            info.queryDtype != ge::DT_INT8,
+            OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "query", Ops::Base::ToString(info.queryDtype), "INT8"),
+            return ge::GRAPH_FAILED);
+        ge::DataType qScaleDtype = context_->GetOptionalInputDesc(PKI_Q_DESCALE_INDEX)->GetDataType();
+        OP_CHECK_IF(qScaleDtype != ge::DT_FLOAT16,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "q_descale", Ops::Base::ToString(qScaleDtype),
+                                              "FLOAT16"),
+                    return ge::GRAPH_FAILED);
+        // 0 池纯尾块时 k_descale 可为空张量(见上方放宽), 其 dtype 检查同步跳过
+        if (kDescaleTensor != nullptr) {
+            ge::DataType kScaleDtype = context_->GetOptionalInputDesc(PKI_K_DESCALE_INDEX)->GetDataType();
+            OP_CHECK_IF(kScaleDtype != ge::DT_FLOAT16,
+                        OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "k_descale",
+                                                  Ops::Base::ToString(kScaleDtype), "FLOAT16"),
+                        return ge::GRAPH_FAILED);
+        }
+        OP_CHECK_IF(info.weightsDtype != ge::DT_FLOAT16,
+                    OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "weights",
+                                              Ops::Base::ToString(info.weightsDtype), "FLOAT16"),
+                    return ge::GRAPH_FAILED);
+    }
+
+    // N1, N2, D from query shape
+    if (info.layoutQ == PkiDataLayout::BSND) {
+        OP_CHECK_IF(queryShape->GetStorageShape().GetDimNum() != 4,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "query",
+                                                 std::to_string(queryShape->GetStorageShape().GetDimNum()), "4D"),
+                    return ge::GRAPH_FAILED);
+        info.bSize = queryShape->GetStorageShape().GetDim(0);
+        info.s1Size = queryShape->GetStorageShape().GetDim(1);
+        info.n1Size = queryShape->GetStorageShape().GetDim(2);
+        info.headDim = queryShape->GetStorageShape().GetDim(3);
+    } else {
+        OP_CHECK_IF(queryShape->GetStorageShape().GetDimNum() != 3,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "query",
+                                                 std::to_string(queryShape->GetStorageShape().GetDimNum()), "3D"),
+                    return ge::GRAPH_FAILED);
+        info.bSize = 0;                                        // determined from actual_seq_q
+        info.s1Size = queryShape->GetStorageShape().GetDim(0); // T1
+        info.n1Size = queryShape->GetStorageShape().GetDim(1);
+        info.headDim = queryShape->GetStorageShape().GetDim(2);
+    }
+
+    info.n2Size = PKI_N2_FIXED;
+    if (info.n1Size > PKI_N1_LIMIT) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context_->GetNodeName(), "N1", std::to_string(info.n1Size),
+                                              "N1 must be <= " + std::to_string(PKI_N1_LIMIT));
+        return ge::GRAPH_FAILED;
+    }
+    if (info.headDim != PKI_HEAD_DIM) {
+        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "headDim", std::to_string(info.headDim), "128");
+        return ge::GRAPH_FAILED;
+    }
+    // mxFP8 尾维 [D/64, 2] 要求 headDim 是 64 的倍数
+    if (info.quantMode == PKI_QUANT_MXFP8 && info.headDim % PKI_MX_SCALE_SHAPE_ALIGN != 0) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            context_->GetNodeName(), "headDim", std::to_string(info.headDim),
+            "quant_mode=1 (mxFP8) requires headDim % " + std::to_string(PKI_MX_SCALE_SHAPE_ALIGN) + " == 0");
+        return ge::GRAPH_FAILED;
+    }
+    info.gSize = info.n1Size / info.n2Size;
+
+    // S2 from key shape
+    if (info.pageAttention) {
+        OP_CHECK_IF(keyShape->GetStorageShape().GetDimNum() != 4,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "pool_key",
+                                                 std::to_string(keyShape->GetStorageShape().GetDimNum()), "4D"),
+                    return ge::GRAPH_FAILED);
+        info.blockSize = keyShape->GetStorageShape().GetDim(1);
+        if (info.blockSize == 0 || info.blockSize % PKI_BLOCK_SIZE_FACTOR != 0 ||
+            info.blockSize > PKI_BLOCK_SIZE_LIMIT) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context_->GetNodeName(), "blockSize", std::to_string(info.blockSize),
+                                                  "must be multiple of " + std::to_string(PKI_BLOCK_SIZE_FACTOR) +
+                                                      " and <= " + std::to_string(PKI_BLOCK_SIZE_LIMIT));
+            return ge::GRAPH_FAILED;
+        }
+        OP_CHECK_IF(static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(2)) != info.n2Size,
+                    OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "pool_key N2",
+                                              std::to_string(keyShape->GetStorageShape().GetDim(2)),
+                                              std::to_string(info.n2Size)),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(3)) != info.headDim,
+                    OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "pool_key D",
+                                              std::to_string(keyShape->GetStorageShape().GetDim(3)),
+                                              std::to_string(info.headDim)),
+                    return ge::GRAPH_FAILED);
+        // keyStride0 优先级: 属性 key_stride0(eager 路径来源) >
+        // 运行时 stride(图模式) > 连续推导 blockSize*N2*headDim
+        const int64_t* keyStride0Attr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_KEY_STRIDE0);
+        if (keyStride0Attr != nullptr && *keyStride0Attr >= 0) {
+            uint64_t contiguousStride0 = static_cast<uint64_t>(info.blockSize) * info.n2Size * info.headDim;
+            OP_CHECK_IF(static_cast<uint64_t>(*keyStride0Attr) < contiguousStride0,
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                            context_->GetNodeName(), "key_stride0", std::to_string(*keyStride0Attr),
+                            "must be >= contiguous stride " + std::to_string(contiguousStride0)),
+                        return ge::GRAPH_FAILED);
+            info.keyStride0 = static_cast<uint32_t>(*keyStride0Attr);
+        } else if (!keyStridesVec_.empty() && keyStridesVec_[0] != 0) {
+            info.keyStride0 = keyStridesVec_[0];
+        } else {
+            info.keyStride0 = info.blockSize * info.n2Size * info.headDim;
+        }
+        // S2 = maxBlockNumPerBatch * blockSize, 在 block_table 解析处设置
+        // (kernel kSeqSize 用作 scoreGm 行距, 不可为 0)
+        info.s2Size = 0;
+        // k_descale stride0 接线(量化场景): 优先级同 key_stride0;
+        // 连续 stride0: mode=0/2=blockSize*N2(FP16 scale 元素单位), mode=1=blockSize*N2*(D/32); 非量化保持 0
+        if (info.quantMode == PKI_QUANT_FP8_PER_TOKEN || info.quantMode == PKI_QUANT_MXFP8 ||
+            info.quantMode == PKI_QUANT_INT8) {
+            const int64_t* kdsStride0Attr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_K_DESCALE_STRIDE0);
+            if (kdsStride0Attr != nullptr && *kdsStride0Attr >= 0) {
+                // 属性指定: 校验不小于连续 stride(0 轴非连续只允许加 padding)
+                uint64_t contigKdsStride0 =
+                    (info.quantMode == PKI_QUANT_MXFP8) ?
+                        static_cast<uint64_t>(info.blockSize) * info.n2Size * (info.headDim / PKI_MX_SCALE_GROUP_SIZE) :
+                        static_cast<uint64_t>(info.blockSize) * info.n2Size;
+                OP_CHECK_IF(static_cast<uint64_t>(*kdsStride0Attr) < contigKdsStride0,
+                            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                                context_->GetNodeName(), "k_descale_stride0", std::to_string(*kdsStride0Attr),
+                                "must be >= contiguous stride " + std::to_string(contigKdsStride0)),
+                            return ge::GRAPH_FAILED);
+                info.keyDequantScaleStride0 = static_cast<uint32_t>(*kdsStride0Attr);
+            } else if (!keyDequantScaleStridesVec_.empty() && keyDequantScaleStridesVec_[0] != 0) {
+                info.keyDequantScaleStride0 = keyDequantScaleStridesVec_[0];
+            } else if (info.quantMode == PKI_QUANT_MXFP8) {
+                info.keyDequantScaleStride0 = info.blockSize * info.n2Size * (info.headDim / PKI_MX_SCALE_GROUP_SIZE);
+            } else {
+                info.keyDequantScaleStride0 = info.blockSize * info.n2Size;
+            }
+        }
+    } else if (info.layoutK == PkiDataLayout::BSND) {
+        OP_CHECK_IF(keyShape->GetStorageShape().GetDimNum() != 4,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "pool_key",
+                                                 std::to_string(keyShape->GetStorageShape().GetDimNum()), "4D"),
+                    return ge::GRAPH_FAILED);
+        info.s2Size = keyShape->GetStorageShape().GetDim(1);
+        if (info.n2Size != keyShape->GetStorageShape().GetDim(2)) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                context_->GetNodeName(), "query N2 and pool_key N2",
+                std::to_string(info.n2Size) + " and " + std::to_string(keyShape->GetStorageShape().GetDim(2)),
+                "N2 mismatch between query and pool_key");
+            return ge::GRAPH_FAILED;
+        }
+        OP_CHECK_IF(static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(3)) != info.headDim,
+                    OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "pool_key D",
+                                              std::to_string(keyShape->GetStorageShape().GetDim(3)),
+                                              std::to_string(info.headDim)),
+                    return ge::GRAPH_FAILED);
+        // BSND: kernel 按 tensorKeyOffset 连续寻址, stride0 属性仅 PA 分支消费;
+        // 非 PA 下显式指定说明输入非连续, 显式拒绝
+        {
+            const int64_t* ks0Attr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_KEY_STRIDE0);
+            OP_CHECK_IF(ks0Attr != nullptr && *ks0Attr >= 0,
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                            context_->GetNodeName(), "key_stride0", std::to_string(*ks0Attr),
+                            "key_stride0 is only supported with layout_k=PA_BBND, but layout_k is BSND"),
+                        return ge::GRAPH_FAILED);
+            const int64_t* kds0Attr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_K_DESCALE_STRIDE0);
+            OP_CHECK_IF(kds0Attr != nullptr && *kds0Attr >= 0,
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                            context_->GetNodeName(), "k_descale_stride0", std::to_string(*kds0Attr),
+                            "k_descale_stride0 is only supported with layout_k=PA_BBND, but layout_k is BSND"),
+                        return ge::GRAPH_FAILED);
+        }
+        info.keyStride0 = 0;
+    } else {
+        OP_CHECK_IF(keyShape->GetStorageShape().GetDimNum() != 3,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "pool_key",
+                                                 std::to_string(keyShape->GetStorageShape().GetDimNum()), "3D"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(1)) != info.n2Size,
+                    OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "pool_key N2",
+                                              std::to_string(keyShape->GetStorageShape().GetDim(1)),
+                                              std::to_string(info.n2Size)),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(2)) != info.headDim,
+                    OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "pool_key D",
+                                              std::to_string(keyShape->GetStorageShape().GetDim(2)),
+                                              std::to_string(info.headDim)),
+                    return ge::GRAPH_FAILED);
+        // T2 = 累计 pool 总数; kSeqSize 用作 scoreGm 行距, 取 0 会导致行间覆盖
+        info.s2Size = static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(0));
+        // TND: kernel 按 tensorKeyOffset 连续寻址, stride0 属性仅 PA 分支消费;
+        // 非 PA 下显式指定说明输入非连续, 显式拒绝
+        {
+            const int64_t* ks0Attr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_KEY_STRIDE0);
+            OP_CHECK_IF(ks0Attr != nullptr && *ks0Attr >= 0,
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                            context_->GetNodeName(), "key_stride0", std::to_string(*ks0Attr),
+                            "key_stride0 is only supported with layout_k=PA_BBND, but layout_k is TND"),
+                        return ge::GRAPH_FAILED);
+            const int64_t* kds0Attr = attrs->GetAttrPointer<int64_t>(PKI_ATTR_K_DESCALE_STRIDE0);
+            OP_CHECK_IF(kds0Attr != nullptr && *kds0Attr >= 0,
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                            context_->GetNodeName(), "k_descale_stride0", std::to_string(*kds0Attr),
+                            "k_descale_stride0 is only supported with layout_k=PA_BBND, but layout_k is TND"),
+                        return ge::GRAPH_FAILED);
+        }
+        info.keyStride0 = 0;
+    }
+    // block_table for PA
+    if (info.pageAttention) {
+        const gert::Tensor* blockTableTensor = context_->GetOptionalInputTensor(PKI_BLOCK_TABLE_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, blockTableTensor);
+        const gert::StorageShape* btShape = context_->GetOptionalInputShape(PKI_BLOCK_TABLE_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, btShape);
+        OP_CHECK_IF(btShape->GetStorageShape().GetDimNum() != 2,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "block_table",
+                                                 std::to_string(btShape->GetStorageShape().GetDimNum()), "2D"),
+                    return ge::GRAPH_FAILED);
+        info.maxBlockNumPerBatch = btShape->GetStorageShape().GetDim(1);
+        // S2 = maxBlockNumPerBatch * blockSize(每 batch 最大 pool 数上界);
+        // kSeqSize 用作 scoreGm 行距, 取 0 会导致行间覆盖
+        info.s2Size = info.maxBlockNumPerBatch * info.blockSize;
+    }
+
+    // ---- Tensor shape validation ----
+
+    // weights shape: BSND (B,S1,N1) 3D / TND (T1,N1) 2D
+    {
+        const gert::StorageShape* wShape = context_->GetInputShape(PKI_WEIGHTS_INDEX);
+        if (info.layoutQ == PkiDataLayout::BSND) {
+            OP_CHECK_IF(wShape->GetStorageShape().GetDimNum() != 3,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "weights",
+                                                     std::to_string(wShape->GetStorageShape().GetDimNum()), "3D"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(wShape->GetStorageShape().GetDim(0) != info.bSize,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "weights B",
+                                                  std::to_string(wShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.bSize)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(wShape->GetStorageShape().GetDim(1) != info.s1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "weights S1",
+                                                  std::to_string(wShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(info.s1Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(wShape->GetStorageShape().GetDim(2) != info.n1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "weights N1",
+                                                  std::to_string(wShape->GetStorageShape().GetDim(2)),
+                                                  std::to_string(info.n1Size)),
+                        return ge::GRAPH_FAILED);
+        } else {
+            OP_CHECK_IF(wShape->GetStorageShape().GetDimNum() != 2,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "weights",
+                                                     std::to_string(wShape->GetStorageShape().GetDimNum()), "2D"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(wShape->GetStorageShape().GetDim(0) != info.s1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "weights T1",
+                                                  std::to_string(wShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.s1Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(wShape->GetStorageShape().GetDim(1) != info.n1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "weights N1",
+                                                  std::to_string(wShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(info.n1Size)),
+                        return ge::GRAPH_FAILED);
+        }
+    }
+
+    // pool_tail_k shape: (B,) 1D
+    {
+        const gert::StorageShape* ptkShape = context_->GetInputShape(PKI_POOL_TAIL_K_INDEX);
+        OP_CHECK_IF(ptkShape->GetStorageShape().GetDimNum() != 1,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "pool_tail_k",
+                                                 std::to_string(ptkShape->GetStorageShape().GetDimNum()), "1D"),
+                    return ge::GRAPH_FAILED);
+        // B count checked in value-range validation below
+    }
+
+    // actual_seq_q shape (non-null, TND only): (B,) 1D prefix sum
+    {
+        const gert::Tensor* actSeqQT = context_->GetOptionalInputTensor(PKI_ACTUAL_SEQ_Q_INDEX);
+        if (actSeqQT != nullptr) {
+            const gert::StorageShape* asqShape = context_->GetOptionalInputShape(PKI_ACTUAL_SEQ_Q_INDEX);
+            OP_CHECK_NULL_WITH_CONTEXT(context_, asqShape);
+            OP_CHECK_IF(asqShape->GetStorageShape().GetDimNum() != 1,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "actual_seq_q",
+                                                     std::to_string(asqShape->GetStorageShape().GetDimNum()), "1D"),
+                        return ge::GRAPH_FAILED);
+        }
+    }
+
+    // actual_seq_k shape (non-null, TND/PA): (B,) 1D
+    {
+        const gert::Tensor* actSeqKT = context_->GetOptionalInputTensor(PKI_ACTUAL_SEQ_K_INDEX);
+        if (actSeqKT != nullptr) {
+            const gert::StorageShape* askShape = context_->GetOptionalInputShape(PKI_ACTUAL_SEQ_K_INDEX);
+            OP_CHECK_NULL_WITH_CONTEXT(context_, askShape);
+            OP_CHECK_IF(askShape->GetStorageShape().GetDimNum() != 1,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "actual_seq_k",
+                                                     std::to_string(askShape->GetStorageShape().GetDimNum()), "1D"),
+                        return ge::GRAPH_FAILED);
+        }
+    }
+
+    // q_descale shape (non-null, quantMode>=0): mode=0 为 BSND 3D / TND 2D;
+    // mode=1 (mxFP8) 追加 [D/64, 2] 尾维 -> BSND 5D / TND 4D;
+    // mode=2 (int8) 与 mode=0 同口径(去 D 轴逐维相等, 落 3D/2D 分支)
+    if (qDescaleTensor != nullptr) {
+        const gert::StorageShape* qdsShape = context_->GetOptionalInputShape(PKI_Q_DESCALE_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, qdsShape);
+        if (info.layoutQ == PkiDataLayout::BSND) {
+            size_t expectDims = (info.quantMode == PKI_QUANT_MXFP8) ? 5 : 3;
+            OP_CHECK_IF(
+                qdsShape->GetStorageShape().GetDimNum() != expectDims,
+                OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context_->GetNodeName(), "q_descale",
+                                                         std::to_string(qdsShape->GetStorageShape().GetDimNum()),
+                                                         "quant_mode=" + std::to_string(info.quantMode)),
+                return ge::GRAPH_FAILED);
+            OP_CHECK_IF(qdsShape->GetStorageShape().GetDim(0) != info.bSize,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "q_descale B",
+                                                  std::to_string(qdsShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.bSize)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(qdsShape->GetStorageShape().GetDim(1) != info.s1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "q_descale S1",
+                                                  std::to_string(qdsShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(info.s1Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(qdsShape->GetStorageShape().GetDim(2) != info.n1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "q_descale N1",
+                                                  std::to_string(qdsShape->GetStorageShape().GetDim(2)),
+                                                  std::to_string(info.n1Size)),
+                        return ge::GRAPH_FAILED);
+            if (info.quantMode == PKI_QUANT_MXFP8) {
+                // mxFP8 尾维 [D/64, 2] 校验
+                uint32_t expectScaleD = info.headDim / PKI_MX_SCALE_SHAPE_ALIGN;
+                OP_CHECK_IF(
+                    qdsShape->GetStorageShape().GetDim(3) != static_cast<int64_t>(expectScaleD) ||
+                        qdsShape->GetStorageShape().GetDim(4) != static_cast<int64_t>(PKI_MX_E8M0_SCALE_PACK_NUM),
+                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                        context_->GetNodeName(), "q_descale",
+                        "[" + std::to_string(qdsShape->GetStorageShape().GetDim(3)) + ", " +
+                            std::to_string(qdsShape->GetStorageShape().GetDim(4)) + "]",
+                        "last dims must be [" + std::to_string(expectScaleD) + ", " +
+                            std::to_string(PKI_MX_E8M0_SCALE_PACK_NUM) + "]"),
+                    return ge::GRAPH_FAILED);
+            }
+        } else {
+            size_t expectDims = (info.quantMode == PKI_QUANT_MXFP8) ? 4 : 2;
+            OP_CHECK_IF(
+                qdsShape->GetStorageShape().GetDimNum() != expectDims,
+                OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context_->GetNodeName(), "q_descale",
+                                                         std::to_string(qdsShape->GetStorageShape().GetDimNum()),
+                                                         "quant_mode=" + std::to_string(info.quantMode)),
+                return ge::GRAPH_FAILED);
+            OP_CHECK_IF(qdsShape->GetStorageShape().GetDim(0) != info.s1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "q_descale T1",
+                                                  std::to_string(qdsShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.s1Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(qdsShape->GetStorageShape().GetDim(1) != info.n1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "q_descale N1",
+                                                  std::to_string(qdsShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(info.n1Size)),
+                        return ge::GRAPH_FAILED);
+            if (info.quantMode == PKI_QUANT_MXFP8) {
+                uint32_t expectScaleD = info.headDim / PKI_MX_SCALE_SHAPE_ALIGN;
+                OP_CHECK_IF(
+                    qdsShape->GetStorageShape().GetDim(2) != static_cast<int64_t>(expectScaleD) ||
+                        qdsShape->GetStorageShape().GetDim(3) != static_cast<int64_t>(PKI_MX_E8M0_SCALE_PACK_NUM),
+                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                        context_->GetNodeName(), "q_descale",
+                        "[" + std::to_string(qdsShape->GetStorageShape().GetDim(2)) + ", " +
+                            std::to_string(qdsShape->GetStorageShape().GetDim(3)) + "]",
+                        "last dims must be [" + std::to_string(expectScaleD) + ", " +
+                            std::to_string(PKI_MX_E8M0_SCALE_PACK_NUM) + "]"),
+                    return ge::GRAPH_FAILED);
+            }
+        }
+    }
+
+    // k_descale shape (non-null, quantMode>=0): mode=0 为 BSND/PA 3D 或 TND 2D;
+    // mode=1 (mxFP8) 追加 [D/64, 2] 尾维 -> BSND/PA 5D / TND 4D;
+    // mode=2 (int8) 与 mode=0 同口径(去 D 轴逐维相等, 落 3D/2D 分支)
+    if (kDescaleTensor != nullptr) {
+        const gert::StorageShape* kdsShape = context_->GetOptionalInputShape(PKI_K_DESCALE_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, kdsShape);
+        if (info.pageAttention) {
+            size_t expectDims = (info.quantMode == PKI_QUANT_MXFP8) ? 5 : 3;
+            OP_CHECK_IF(
+                kdsShape->GetStorageShape().GetDimNum() != expectDims,
+                OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context_->GetNodeName(), "k_descale",
+                                                         std::to_string(kdsShape->GetStorageShape().GetDimNum()),
+                                                         "quant_mode=" + std::to_string(info.quantMode)),
+                return ge::GRAPH_FAILED);
+            OP_CHECK_IF(kdsShape->GetStorageShape().GetDim(1) != info.blockSize,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "k_descale blockSize",
+                                                  std::to_string(kdsShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(info.blockSize)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(kdsShape->GetStorageShape().GetDim(2) != info.n2Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "k_descale N2",
+                                                  std::to_string(kdsShape->GetStorageShape().GetDim(2)),
+                                                  std::to_string(info.n2Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(
+                kdsShape->GetStorageShape().GetDim(0) != keyShape->GetStorageShape().GetDim(0),
+                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context_->GetNodeName(), "k_descale blockNum and key blockNum",
+                                                       std::to_string(kdsShape->GetStorageShape().GetDim(0)) + " and " +
+                                                           std::to_string(keyShape->GetStorageShape().GetDim(0)),
+                                                       "k_descale blockNum must match key blockNum"),
+                return ge::GRAPH_FAILED);
+            if (info.quantMode == PKI_QUANT_MXFP8) {
+                uint32_t expectScaleD = info.headDim / PKI_MX_SCALE_SHAPE_ALIGN;
+                OP_CHECK_IF(
+                    kdsShape->GetStorageShape().GetDim(3) != static_cast<int64_t>(expectScaleD) ||
+                        kdsShape->GetStorageShape().GetDim(4) != static_cast<int64_t>(PKI_MX_E8M0_SCALE_PACK_NUM),
+                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                        context_->GetNodeName(), "k_descale",
+                        "[" + std::to_string(kdsShape->GetStorageShape().GetDim(3)) + ", " +
+                            std::to_string(kdsShape->GetStorageShape().GetDim(4)) + "]",
+                        "last dims must be [" + std::to_string(expectScaleD) + ", " +
+                            std::to_string(PKI_MX_E8M0_SCALE_PACK_NUM) + "]"),
+                    return ge::GRAPH_FAILED);
+            }
+        } else if (info.layoutK == PkiDataLayout::BSND) {
+            size_t expectDims = (info.quantMode == PKI_QUANT_MXFP8) ? 5 : 3;
+            OP_CHECK_IF(
+                kdsShape->GetStorageShape().GetDimNum() != expectDims,
+                OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context_->GetNodeName(), "k_descale",
+                                                         std::to_string(kdsShape->GetStorageShape().GetDimNum()),
+                                                         "quant_mode=" + std::to_string(info.quantMode)),
+                return ge::GRAPH_FAILED);
+            OP_CHECK_IF(kdsShape->GetStorageShape().GetDim(0) != info.bSize,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "k_descale B",
+                                                  std::to_string(kdsShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.bSize)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(kdsShape->GetStorageShape().GetDim(1) != info.s2Size,
+                        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context_->GetNodeName(), "k_descale S2 and key S2",
+                                                               std::to_string(kdsShape->GetStorageShape().GetDim(1)) +
+                                                                   " and " + std::to_string(info.s2Size),
+                                                               "k_descale S2 must match key S2"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(kdsShape->GetStorageShape().GetDim(2) != info.n2Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "k_descale N2",
+                                                  std::to_string(kdsShape->GetStorageShape().GetDim(2)),
+                                                  std::to_string(info.n2Size)),
+                        return ge::GRAPH_FAILED);
+            if (info.quantMode == PKI_QUANT_MXFP8) {
+                uint32_t expectScaleD = info.headDim / PKI_MX_SCALE_SHAPE_ALIGN;
+                OP_CHECK_IF(
+                    kdsShape->GetStorageShape().GetDim(3) != static_cast<int64_t>(expectScaleD) ||
+                        kdsShape->GetStorageShape().GetDim(4) != static_cast<int64_t>(PKI_MX_E8M0_SCALE_PACK_NUM),
+                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                        context_->GetNodeName(), "k_descale",
+                        "[" + std::to_string(kdsShape->GetStorageShape().GetDim(3)) + ", " +
+                            std::to_string(kdsShape->GetStorageShape().GetDim(4)) + "]",
+                        "last dims must be [" + std::to_string(expectScaleD) + ", " +
+                            std::to_string(PKI_MX_E8M0_SCALE_PACK_NUM) + "]"),
+                    return ge::GRAPH_FAILED);
+            }
+        } else {
+            size_t expectDims = (info.quantMode == PKI_QUANT_MXFP8) ? 4 : 2;
+            OP_CHECK_IF(
+                kdsShape->GetStorageShape().GetDimNum() != expectDims,
+                OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context_->GetNodeName(), "k_descale",
+                                                         std::to_string(kdsShape->GetStorageShape().GetDimNum()),
+                                                         "quant_mode=" + std::to_string(info.quantMode)),
+                return ge::GRAPH_FAILED);
+            OP_CHECK_IF(
+                kdsShape->GetStorageShape().GetDim(0) != keyShape->GetStorageShape().GetDim(0),
+                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context_->GetNodeName(), "k_descale T2 and key T2",
+                                                       std::to_string(kdsShape->GetStorageShape().GetDim(0)) + " and " +
+                                                           std::to_string(keyShape->GetStorageShape().GetDim(0)),
+                                                       "k_descale T2 must match key T2"),
+                return ge::GRAPH_FAILED);
+            OP_CHECK_IF(kdsShape->GetStorageShape().GetDim(1) != info.n2Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "k_descale N2",
+                                                  std::to_string(kdsShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(info.n2Size)),
+                        return ge::GRAPH_FAILED);
+            if (info.quantMode == PKI_QUANT_MXFP8) {
+                uint32_t expectScaleD = info.headDim / PKI_MX_SCALE_SHAPE_ALIGN;
+                OP_CHECK_IF(
+                    kdsShape->GetStorageShape().GetDim(2) != static_cast<int64_t>(expectScaleD) ||
+                        kdsShape->GetStorageShape().GetDim(3) != static_cast<int64_t>(PKI_MX_E8M0_SCALE_PACK_NUM),
+                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                        context_->GetNodeName(), "k_descale",
+                        "[" + std::to_string(kdsShape->GetStorageShape().GetDim(2)) + ", " +
+                            std::to_string(kdsShape->GetStorageShape().GetDim(3)) + "]",
+                        "last dims must be [" + std::to_string(expectScaleD) + ", " +
+                            std::to_string(PKI_MX_E8M0_SCALE_PACK_NUM) + "]"),
+                    return ge::GRAPH_FAILED);
+            }
+        }
+    }
+
+    // sparse_indices_out shape: BSND (B,S1,topk+poolSize-1) 3D / TND (T1,topk+poolSize-1) 2D
+    {
+        const gert::StorageShape* idxOutShape = context_->GetOutputShape(PKI_SPARSE_INDICES_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, idxOutShape);
+        int64_t outLastDim = static_cast<int64_t>(info.topk) + info.poolSize - 1;
+        if (info.layoutQ == PkiDataLayout::BSND) {
+            OP_CHECK_IF(idxOutShape->GetStorageShape().GetDimNum() != 3,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "sparse_indices_out",
+                                                     std::to_string(idxOutShape->GetStorageShape().GetDimNum()), "3D"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(idxOutShape->GetStorageShape().GetDim(0) != info.bSize,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_indices_out B",
+                                                  std::to_string(idxOutShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.bSize)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(idxOutShape->GetStorageShape().GetDim(1) != info.s1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_indices_out S1",
+                                                  std::to_string(idxOutShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(info.s1Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(idxOutShape->GetStorageShape().GetDim(2) != outLastDim,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_indices_out last dim",
+                                                  std::to_string(idxOutShape->GetStorageShape().GetDim(2)),
+                                                  std::to_string(outLastDim)),
+                        return ge::GRAPH_FAILED);
+        } else {
+            OP_CHECK_IF(idxOutShape->GetStorageShape().GetDimNum() != 2,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "sparse_indices_out",
+                                                     std::to_string(idxOutShape->GetStorageShape().GetDimNum()), "2D"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(idxOutShape->GetStorageShape().GetDim(0) != info.s1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_indices_out T1",
+                                                  std::to_string(idxOutShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.s1Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(idxOutShape->GetStorageShape().GetDim(1) != outLastDim,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_indices_out last dim",
+                                                  std::to_string(idxOutShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(outLastDim)),
+                        return ge::GRAPH_FAILED);
+        }
+    }
+
+    // sparse_values_out shape (returnValue=true): BSND (B,S1,topk//poolSize) 3D / TND (T1,topk//poolSize) 2D
+    if (info.returnValue) {
+        const gert::StorageShape* valOutShape = context_->GetOutputShape(PKI_SPARSE_VALUES_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, valOutShape);
+        int64_t valLastDim = static_cast<int64_t>(info.sparseCount);
+        if (info.layoutQ == PkiDataLayout::BSND) {
+            OP_CHECK_IF(valOutShape->GetStorageShape().GetDimNum() != 3,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "sparse_values_out",
+                                                     std::to_string(valOutShape->GetStorageShape().GetDimNum()), "3D"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(valOutShape->GetStorageShape().GetDim(0) != info.bSize,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_values_out B",
+                                                  std::to_string(valOutShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.bSize)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(valOutShape->GetStorageShape().GetDim(1) != info.s1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_values_out S1",
+                                                  std::to_string(valOutShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(info.s1Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(valOutShape->GetStorageShape().GetDim(2) != valLastDim,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_values_out last dim",
+                                                  std::to_string(valOutShape->GetStorageShape().GetDim(2)),
+                                                  std::to_string(valLastDim)),
+                        return ge::GRAPH_FAILED);
+        } else {
+            OP_CHECK_IF(valOutShape->GetStorageShape().GetDimNum() != 2,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "sparse_values_out",
+                                                     std::to_string(valOutShape->GetStorageShape().GetDimNum()), "2D"),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(valOutShape->GetStorageShape().GetDim(0) != info.s1Size,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_values_out T1",
+                                                  std::to_string(valOutShape->GetStorageShape().GetDim(0)),
+                                                  std::to_string(info.s1Size)),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(valOutShape->GetStorageShape().GetDim(1) != valLastDim,
+                        OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "sparse_values_out last dim",
+                                                  std::to_string(valOutShape->GetStorageShape().GetDim(1)),
+                                                  std::to_string(valLastDim)),
+                        return ge::GRAPH_FAILED);
+        }
+    }
+
+    // ---- Value-range validation (requires ValueDepend + support_aclnn) ----
+
+    // #5/#6: actual_seq_q prefix-sum (TND): determines B, validates non-decreasing + last==T1
+    if (info.layoutQ == PkiDataLayout::TND) {
+        const gert::Tensor* asqTensor = context_->GetOptionalInputTensor(PKI_ACTUAL_SEQ_Q_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, asqTensor);
+        // B is derived from the shape (element count), available in both eager and
+        // GE graph mode.
+        int64_t asqCount = asqTensor->GetShapeSize();
+        info.bSize = static_cast<uint32_t>(asqCount);
+        const int64_t* asqData = IsHostVisibleValue(asqTensor) ? asqTensor->GetData<int64_t>() : nullptr;
+        if (asqData == nullptr) {
+            // Device tensor(GE 图模式 / eager Tensor 变体 NPU 输入): tiling 期值不可见。
+            // 跳过 host 侧值校验; kernel 运行期从 GM 读前缀和(GetActualSeqLen)。
+            OP_LOGI(context_, "TND: actual_seq_q data is not host-visible (device tensor), skip value validation");
+        } else {
+            int64_t prev = 0;
+            for (int64_t i = 0; i < asqCount; ++i) {
+                OP_CHECK_IF(asqData[i] < 0,
+                            OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "actual_seq_q",
+                                                      std::to_string(asqData[i]), "must be >= 0"),
+                            return ge::GRAPH_FAILED);
+                OP_CHECK_IF(
+                    asqData[i] < prev,
+                    OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context_->GetNodeName(), "actual_seq_q",
+                                                           std::to_string(asqData[i]) + " and " + std::to_string(prev),
+                                                           "actual_seq_q must be non-decreasing"),
+                    return ge::GRAPH_FAILED);
+                prev = asqData[i];
+            }
+            if (asqCount > 0) {
+                OP_CHECK_IF(
+                    asqData[asqCount - 1] != static_cast<int64_t>(info.s1Size),
+                    OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "actual_seq_q last",
+                                              std::to_string(asqData[asqCount - 1]), std::to_string(info.s1Size)),
+                    return ge::GRAPH_FAILED);
+            }
+        }
+    }
+
+    // #5: actual_seq_k values: TND prefix-sum / PA non-prefix-sum
+    if (info.layoutK == PkiDataLayout::TND || info.pageAttention) {
+        const gert::Tensor* askTensor = context_->GetOptionalInputTensor(PKI_ACTUAL_SEQ_K_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, askTensor);
+        const int64_t* askData = IsHostVisibleValue(askTensor) ? askTensor->GetData<int64_t>() : nullptr;
+        int64_t askCount = askTensor->GetShapeSize();
+        OP_CHECK_IF(static_cast<uint32_t>(askCount) != info.bSize,
+                    OP_LOGE_FOR_INVALID_SHAPESIZE(context_->GetNodeName(), "actual_seq_k", std::to_string(askCount),
+                                                  std::to_string(info.bSize)),
+                    return ge::GRAPH_FAILED);
+
+        if (askData == nullptr) {
+            // Device tensor: tiling 期值不可见, 跳过 host 侧值校验,
+            // kernel 运行期从 GM 读值; PA maxBlockNumPerSeq 检查同样推迟
+            OP_LOGI(context_, "actual_seq_k data is not host-visible (device tensor), skip value validation");
+        } else if (info.layoutK == PkiDataLayout::TND) {
+            int64_t prev = 0;
+            for (int64_t i = 0; i < askCount; ++i) {
+                OP_CHECK_IF(askData[i] < 0,
+                            OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "actual_seq_k",
+                                                      std::to_string(askData[i]), "must be >= 0"),
+                            return ge::GRAPH_FAILED);
+                OP_CHECK_IF(
+                    askData[i] < prev,
+                    OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context_->GetNodeName(), "actual_seq_k",
+                                                           std::to_string(askData[i]) + " and " + std::to_string(prev),
+                                                           "actual_seq_k must be non-decreasing"),
+                    return ge::GRAPH_FAILED);
+                prev = askData[i];
+            }
+            if (askCount > 0) {
+                OP_CHECK_IF(askData[askCount - 1] != static_cast<int64_t>(keyShape->GetStorageShape().GetDim(0)),
+                            OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "actual_seq_k last",
+                                                      std::to_string(askData[askCount - 1]),
+                                                      std::to_string(keyShape->GetStorageShape().GetDim(0))),
+                            return ge::GRAPH_FAILED);
+            }
+        } else {
+            // PA: non-prefix-sum, each value is current batch token count
+            uint32_t maxTokens = 0;
+            for (int64_t i = 0; i < askCount; ++i) {
+                OP_CHECK_IF(askData[i] < 0,
+                            OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "actual_seq_k",
+                                                      std::to_string(askData[i]), "must be >= 0"),
+                            return ge::GRAPH_FAILED);
+                if (static_cast<uint32_t>(askData[i]) > maxTokens) {
+                    maxTokens = static_cast<uint32_t>(askData[i]);
+                }
+            }
+            // #3: block_table dim(1) >= maxBlockNumPerSeq
+            uint32_t maxBlockNumPerSeq = CeilDiv(maxTokens, info.blockSize);
+            OP_CHECK_IF(info.maxBlockNumPerBatch < maxBlockNumPerSeq,
+                        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                            context_->GetNodeName(), "block_table dim(1) and maxBlockNumPerSeq",
+                            std::to_string(info.maxBlockNumPerBatch) + " and " + std::to_string(maxBlockNumPerSeq),
+                            "block_table dim(1) must be >= maxBlockNumPerSeq"),
+                        return ge::GRAPH_FAILED);
+        }
+    }
+
+    // #2: block_table dim(0) == B (PA, after B determined)
+    if (info.pageAttention) {
+        const gert::StorageShape* btShape = context_->GetOptionalInputShape(PKI_BLOCK_TABLE_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, btShape);
+        OP_CHECK_IF(
+            static_cast<uint32_t>(btShape->GetStorageShape().GetDim(0)) != info.bSize,
+            OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "block_table dim(0)",
+                                      std::to_string(btShape->GetStorageShape().GetDim(0)), std::to_string(info.bSize)),
+            return ge::GRAPH_FAILED);
+    }
+
+    // #4: pool_tail_k values: each must be in [0, pool_size-1]
+    {
+        const gert::Tensor* ptkTensor = context_->GetInputTensor(PKI_POOL_TAIL_K_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context_, ptkTensor);
+        OP_CHECK_IF(
+            static_cast<uint32_t>(ptkTensor->GetShapeSize()) != info.bSize,
+            OP_LOGE_FOR_INVALID_SHAPESIZE(context_->GetNodeName(), "pool_tail_k",
+                                          std::to_string(ptkTensor->GetShapeSize()), std::to_string(info.bSize)),
+            return ge::GRAPH_FAILED);
+        const int64_t* ptkData = IsHostVisibleValue(ptkTensor) ? ptkTensor->GetData<int64_t>() : nullptr;
+        if (ptkData != nullptr) {
+            int64_t ptkCount = ptkTensor->GetShapeSize();
+            for (int64_t i = 0; i < ptkCount; ++i) {
+                OP_CHECK_IF(ptkData[i] < 0 || ptkData[i] >= static_cast<int64_t>(info.poolSize),
+                            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                                context_->GetNodeName(), "pool_tail_k", std::to_string(ptkData[i]),
+                                "must be in [0, " + std::to_string(info.poolSize) + ")"),
+                            return ge::GRAPH_FAILED);
+            }
+        }
+    }
+
+    // Validate pool_key contiguity: PA allows 0-axis non-contiguous, BSND/TND require fully contiguous
+    if (CheckKeyContiguous(info) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+
+    return ge::GRAPH_SUCCESS;
+}
+
+ge::graphStatus PoolKeyIndexerTiling::CheckKeyContiguous(const PoolKeyIndexerTilingInfo& info) const
+{
+    // PA_BBND: axis 0 allows non-contiguous, check starts from axis 1
+    // Non-PA: check starts from axis 0 (all axes must be contiguous)
+    size_t checkStartIdx = (info.layoutK == PkiDataLayout::PA_BBND) ? 1 : 0;
+
+    // ---- pool_key 连续性校验(失败日志含 tensor 名/轴号/实际 stride/期望 stride/shape) ----
+    // 0 池空张量(pool_key 未被读取)跳过: 空张量各轴 stride 为分配器残留值(如 dim0=128
+    // 而期望 0), 与连续性语义无关; 池数为 0 时 kernel 不消费 key 数据与 keyStride0
+    if (!keyStridesVec_.empty() && !keyZeroPool_) {
+        const gert::StorageShape* keyShape = context_->GetInputShape(PKI_POOL_KEY_INDEX);
+        if (keyShape != nullptr) {
+            auto& shape = keyShape->GetStorageShape();
+            std::vector<uint32_t> expectedStrides;
+            if (info.layoutK == PkiDataLayout::BSND || info.layoutK == PkiDataLayout::PA_BBND) {
+                expectedStrides = {static_cast<uint32_t>(shape.GetDim(1) * shape.GetDim(2) * shape.GetDim(3)),
+                                   static_cast<uint32_t>(shape.GetDim(2) * shape.GetDim(3)),
+                                   static_cast<uint32_t>(shape.GetDim(3)), 1U};
+            } else { // TND
+                expectedStrides = {static_cast<uint32_t>(shape.GetDim(1) * shape.GetDim(2)),
+                                   static_cast<uint32_t>(shape.GetDim(2)), 1U};
+            }
+            std::string shapeStr = "shape=(";
+            for (size_t i = 0; i < shape.GetDimNum(); ++i) {
+                shapeStr += std::to_string(shape.GetDim(i)) + (i + 1 < shape.GetDimNum() ? "," : ")");
+            }
+            std::string actualStridesStr = "actual strides=(";
+            for (size_t i = 0; i < keyStridesVec_.size(); ++i) {
+                actualStridesStr += std::to_string(keyStridesVec_[i]) + (i + 1 < keyStridesVec_.size() ? "," : ")");
+            }
+            std::string expectedStridesStr = "expected strides=(";
+            for (size_t i = 0; i < expectedStrides.size(); ++i) {
+                expectedStridesStr += std::to_string(expectedStrides[i]) + (i + 1 < expectedStrides.size() ? "," : ")");
+            }
+            for (size_t i = checkStartIdx; i < expectedStrides.size(); ++i) {
+                if (i < keyStridesVec_.size() && keyStridesVec_[i] != expectedStrides[i]) {
+                    OP_LOGE(context_,
+                            "pool_key only supports non-contiguous on the 0-axis, but axis[%zu] stride mismatch: "
+                            "actual stride[%zu]=%u, expected stride[%zu]=%u, %s, %s, %s, layout_k=%s.",
+                            i, i, keyStridesVec_[i], i, expectedStrides[i], shapeStr.c_str(), actualStridesStr.c_str(),
+                            expectedStridesStr.c_str(),
+                            info.layoutK == PkiDataLayout::PA_BBND ?
+                                "PA_BBND" :
+                                (info.layoutK == PkiDataLayout::BSND ? "BSND" : "TND"));
+                    return ge::GRAPH_FAILED;
+                }
+            }
+        }
+    }
+    // ---- k_descale 非连续校验(量化场景, 与 pool_key 同规则: PA 仅 0 轴可非连续, 其余轴必须连续) ----
+    if (info.quantMode == PKI_QUANT_FP8_PER_TOKEN || info.quantMode == PKI_QUANT_MXFP8 ||
+        info.quantMode == PKI_QUANT_INT8) {
+        if (!keyDequantScaleStridesVec_.empty()) {
+            const gert::StorageShape* kdsShape = context_->GetOptionalInputShape(PKI_K_DESCALE_INDEX);
+            if (kdsShape != nullptr) {
+                auto& sShape = kdsShape->GetStorageShape();
+                size_t dimNum = sShape.GetDimNum();
+                // 逐轴推导连续 stride(倒序), 末轴 stride 恒 1
+                std::vector<uint32_t> expectedStrides(dimNum, 1U);
+                for (size_t i = dimNum - 1; i > 0; --i) {
+                    expectedStrides[i - 1] = expectedStrides[i] * static_cast<uint32_t>(sShape.GetDim(i));
+                }
+                std::string shapeStr = "shape=(";
+                for (size_t i = 0; i < dimNum; ++i) {
+                    shapeStr += std::to_string(sShape.GetDim(i)) + (i + 1 < dimNum ? "," : ")");
+                }
+                std::string actualStridesStr = "actual strides=(";
+                for (size_t i = 0; i < keyDequantScaleStridesVec_.size(); ++i) {
+                    actualStridesStr += std::to_string(keyDequantScaleStridesVec_[i]) +
+                                        (i + 1 < keyDequantScaleStridesVec_.size() ? "," : ")");
+                }
+                std::string expectedStridesStr = "expected strides=(";
+                for (size_t i = 0; i < expectedStrides.size(); ++i) {
+                    expectedStridesStr +=
+                        std::to_string(expectedStrides[i]) + (i + 1 < expectedStrides.size() ? "," : ")");
+                }
+                for (size_t i = checkStartIdx; i < dimNum; ++i) {
+                    if (i < keyDequantScaleStridesVec_.size() && keyDequantScaleStridesVec_[i] != expectedStrides[i]) {
+                        OP_LOGE(context_,
+                                "k_descale only supports non-contiguous on the 0-axis, but axis[%zu] stride mismatch: "
+                                "actual stride[%zu]=%u, expected stride[%zu]=%u, %s, %s, %s, quant_mode=%d.",
+                                i, i, keyDequantScaleStridesVec_[i], i, expectedStrides[i], shapeStr.c_str(),
+                                actualStridesStr.c_str(), expectedStridesStr.c_str(), info.quantMode);
+                        return ge::GRAPH_FAILED;
+                    }
+                }
+            }
+        }
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+ge::graphStatus PoolKeyIndexerTiling::CalcTilingParams(PoolKeyIndexerTilingInfo& info)
+{
+    if (info.sparseCount > PKI_TOPK_6K) {
+        tilingData_.set_s1BaseSize(PKI_S1_BASE_SIZE_SMALL);
+        tilingData_.set_mBaseSizeMax(PKI_M_BASE_SIZE_SMALL);
+    } else {
+        tilingData_.set_s1BaseSize(PKI_S1_BASE_SIZE);
+        tilingData_.set_mBaseSizeMax(PKI_M_BASE_SIZE);
+    }
+    tilingData_.set_mBaseSize(tilingData_.get_s1BaseSize() * info.gSize);
+    tilingData_.set_s2BaseSize(PKI_S2_BASE_SIZE);
+    tilingData_.set_trunkLen(GetTrunkLen(info.sparseCount));
+
+    // Core count from platform
+    tilingData_.set_usedCoreNum(info.aicNum);
+    info.usedCoreNum = info.aicNum;
+
+    return ge::GRAPH_SUCCESS;
+}
+
+uint32_t PoolKeyIndexerTiling::GetTrunkLen(uint32_t sparseCount)
+{
+    if (sparseCount <= PKI_TOPK_2K)
+        return PKI_TRUNK_LEN_16K;
+    if (sparseCount <= PKI_TOPK_3K)
+        return PKI_TRUNK_LEN_12K;
+    if (sparseCount <= PKI_TOPK_4K)
+        return PKI_TRUNK_LEN_8K;
+    if (sparseCount <= PKI_TOPK_5K)
+        return PKI_TRUNK_LEN_4K;
+    if (sparseCount <= PKI_TOPK_6K)
+        return PKI_TRUNK_LEN_2K;
+    return PKI_TRUNK_LEN_12K;
+}
+
+// scoreGm 尺寸的 arch 分支开关。1=只对**已确证走 arch22 kernel 的
+// SoC**(NpuArch==DAV_2201, 即 Ascend910B / Ascend910_93)按 arch22 公式取尺寸,
+// 其余 arch 保留 std::max(arch22, arch35) 兜底; 0=无条件 max(基线)。
+// 数值零影响: 只改 workspace **总量**, 三区的相对 offset 与 kernel 侧镜像公式
+// (本函数 :1111-1156 ↔ kernel_arch22.h Init 的 offset 累加)一字未动。
+// 分支判据取"白名单 arch22"而非"黑名单 arch35": NpuArch=2201 在 CANN 平台表里
+// 恰好且只有 Ascend910B/Ascend910_93 两族(platform_config/*.ini 全表核对),
+// 二者都编译 arch22 kernel(op_kernel/pool_key_indexer.cpp:15-19 的
+// #if (__CCE_AICORE__ == 310) → arch35 / #else → arch22)⇒ 任何未登记 arch
+// (含 A5/DAV_3510 与未来变体)都落在 max 兜底分支, 结构上不可能欠配。
+#ifndef PKI_WS_ARCH_BRANCH
+#define PKI_WS_ARCH_BRANCH 1
+#endif
+
+ge::graphStatus PoolKeyIndexerTiling::CalcWorkspaceSize(PoolKeyIndexerTilingInfo& info, uint64_t& workspaceSize)
+{
+    // workspace 布局须与 kernel 侧一致: | mm1ResGm(双缓冲score) | vec1ResGm(LD中间结果) |
+    // vec1ParamGm(LD参数) |; MIX 核上 GetBlockNum() = aicNum, 直接使用 aicNum
+    constexpr uint64_t PKI_BASE_TOPK = 2048;
+    constexpr uint64_t PKI_TOPK_MAX_SIZE = 8192; // LD 区域按 topk 上限预留余量
+    constexpr uint64_t PKI_SPARSE_COUNT_8K = 8192;
+    constexpr uint64_t PKI_S2_BASE_SIZE = 512;
+    constexpr uint64_t PKI_BLOCK_CUBE_SIZE = 16;
+    constexpr uint64_t PKI_WS_DOUBLE = 2;
+    constexpr uint64_t PKI_LD_PARAM_NUM = 16;
+    // arch35(950) kernel 常量(见 op_kernel/arch35/pool_key_indexer_kernel_arch35.h)
+    constexpr uint64_t PKI35_S2_BASE_SIZE = 128;
+    constexpr uint64_t PKI35_S1_BASE_SIZE = 4;
+    constexpr uint64_t PKI35_S1_BASE_SIZE_SMALL = 2;
+    // fp8 量化 gSize<=32 时 kernel 侧组深度(kernel_arch35.h 同名常量镜像)
+    constexpr uint64_t PKI35_S1_BASE_SIZE_MERGED_M = 6;
+    // 与 kernel_arch35.h 的 merged-M 门常量镜像
+    constexpr uint64_t PKI35_SPLITM_HALVES = 2;
+    constexpr uint32_t PKI35_MERGED_M_GSIZE_MAX = 32;
+    constexpr uint64_t PKI35_MERGED_M_MIN_BLOCKS_PER_CORE = 64;
+
+    uint64_t offset = 0;
+    uint32_t aicNum = info.aicNum;
+
+    // kernel InitTilingData: sparseCount > BASE_TOPK 时 s1BaseSize = 8192/sparseCount*2, 否则为 8
+    uint64_t s1BaseSize = (info.sparseCount > PKI_BASE_TOPK) ? (PKI_SPARSE_COUNT_8K / info.sparseCount) * 2 : 8;
+    uint64_t mBaseSizeAlign = RoundUp64(s1BaseSize * info.gSize, PKI_BLOCK_CUBE_SIZE);
+
+    // arch22 score 区元素大小: int8 模式 fixpipe DEQF16 输出 fp16(2B), 其余 fp32(4B);
+    // 仅 arch22 公式使用(arch22 恒 uint32 键, 与 arch35 PKI_SCORE_T_SIZE 无关)
+    constexpr uint64_t PKI_SCORE_T_SIZE_FP16 = 2;
+    constexpr uint64_t PKI_SCORE_T_SIZE_B32 = 4;
+    uint64_t scoreElemSize = (info.quantMode == PKI_QUANT_INT8) ? PKI_SCORE_T_SIZE_FP16 : PKI_SCORE_T_SIZE_B32;
+
+    // scoreGm: aicNum × 双缓冲 × mBaseSizeAlign × s2BaseSize × scoreElemSize (arch22 口径)
+    uint64_t scoreGmSize22 =
+        RoundUp64(static_cast<uint64_t>(aicNum) * PKI_WS_DOUBLE * mBaseSizeAlign * PKI_S2_BASE_SIZE * scoreElemSize,
+                  PKI_GM_ALIGN_BYTES);
+    uint64_t scoreGmSize = scoreGmSize22;
+    // arch35 kernel score 区域: aicNum × s1BaseSize(4|2) × Align(s2Size,128) × 键宽(模式感知);
+    // TND/PA 的 s2Size 可能更大, 需取 max 覆盖
+    // 键宽对齐 QLIV2: mode0/1(FP8/MXFP8)=2B uint16 bf16 键(SCORE_T=uint16, AIV 寄存器内
+    // bf16 换算); mode2(INT8)=4B uint32 fp32 直接稳定排序 —— 误将 int8 替换为 2B 会导致
+    // workspace 欠配且静默越界
+    uint64_t s1BaseSize35 = (info.sparseCount > PKI_BASE_TOPK) ? PKI35_S1_BASE_SIZE_SMALL : PKI35_S1_BASE_SIZE;
+    // kernel 侧组深度门镜像(判据同 kernel_arch35.h): FP8 家族且 gSize<=32 且并行度
+    // 充足时组深度为 6, score/ldTail 区须按 6 行配置防越界; g64-fp8 维持钳制 2
+    // 与 kernel 门镜像: merged-M 仅 mode0(per-token fp8), mxFP8 维持
+    // s1BaseSize=4 的 legacy 路径
+    if (info.sparseCount <= PKI_BASE_TOPK && info.gSize <= PKI35_MERGED_M_GSIZE_MAX &&
+        info.quantMode == PKI_QUANT_FP8_PER_TOKEN) {
+        uint64_t estBlocks = (info.s1Size + PKI35_S1_BASE_SIZE_MERGED_M - 1) / PKI35_S1_BASE_SIZE_MERGED_M *
+                             info.bSize * ((info.s2Size + PKI35_S2_BASE_SIZE - 1) / PKI35_S2_BASE_SIZE);
+        uint64_t strip = PKI35_S1_BASE_SIZE_MERGED_M * info.gSize / PKI35_SPLITM_HALVES;
+        if (estBlocks >= PKI35_MERGED_M_MIN_BLOCKS_PER_CORE * static_cast<uint64_t>(info.aicNum) &&
+            strip % PKI_BLOCK_CUBE_SIZE == 0) {
+            s1BaseSize35 = PKI35_S1_BASE_SIZE_MERGED_M;
+        }
+    }
+    uint64_t s2Size35Align = (info.s2Size + PKI35_S2_BASE_SIZE - 1) / PKI35_S2_BASE_SIZE * PKI35_S2_BASE_SIZE;
+    const uint64_t scoreElemSize35 = (info.quantMode == PKI_QUANT_FP8_PER_TOKEN || info.quantMode == PKI_QUANT_MXFP8) ?
+                                         PKI_SCORE_T_SIZE_FP8 :
+                                     (info.quantMode == PKI_QUANT_INT8) ? PKI_SCORE_T_SIZE_INT8 :
+                                                                          PKI_SCORE_T_SIZE;
+    uint64_t scoreGmSize35 =
+        RoundUp64(static_cast<uint64_t>(aicNum) * s1BaseSize35 * s2Size35Align * scoreElemSize35, PKI_GM_ALIGN_BYTES);
+#if PKI_WS_ARCH_BRANCH
+    // 只有 NpuArch!=DAV_2201(= 不走 arch22 kernel 的 SoC, 含 A5/3510)
+    // 才需要 arch35 项兜底。arch22 侧(910B/910_93)的 kernel 只按 arch22 公式镜像
+    // 推导 mm1ResGm 的分核步长(kernel_arch22.h Init), 从不触及 arch35 项 ⇒ 保留
+    // max 只是白占地址空间(典型 prefill 工况 arch35 项可达 83.97MB, 把 int8 的 2B
+    // scoreElemSize 收益完全吃掉, 使 score 区 dtype 感知成为死代码)。
+    // ⚠ 上面 A5 欠配警告语义保持不变: 本分支下 A5 仍取 max; arch35 项尺寸沿用
+    //   既有的 scoreElemSize35 公式(量化模式键宽感知), 不再改写。
+    if (info.npuArch != NpuArch::DAV_2201) {
+        scoreGmSize = std::max(scoreGmSize, scoreGmSize35);
+    }
+#else
+    scoreGmSize = std::max(scoreGmSize, scoreGmSize35);
+#endif
+    tilingData_.set_wsOffScore(offset);
+    offset += scoreGmSize;
+
+    // arch35 跨核尾段暂存区, 尺寸与 arch35 score 区同构(aicNum × s1BaseSize35 ×
+    // Align(s2Size,128) × 4B)。isLDOpen 时 follower 在区间起始组处理完立即把尾段分数
+    // 转存至此(常规 score 区按组内列复用, 会被后续组/自身归并覆盖), 段首核归并改读此区。
+    // sparseCount>2048 时 kernel 侧 isLDOpen 恒 false, 无需预留
+    if (info.sparseCount <= PKI_BASE_TOPK) {
+        uint64_t ldTailSize35 = RoundUp64(
+            static_cast<uint64_t>(aicNum) * s1BaseSize35 * s2Size35Align * scoreElemSize35, PKI_GM_ALIGN_BYTES);
+        offset += ldTailSize35;
+    }
+
+    // LD score: aicNum × s1BaseSize × 2(头/尾) × 2(idx/value) × TOPK_MAX × sizeof(SCORE_T)
+    // 按 topk 上限 8192 预留，覆盖 kernel 实写的 BASE_TOPK(2048)
+    // arch22 LD 分数暂存区: arch22 恒 uint32 键
+    uint64_t ldScoreSize = RoundUp64(static_cast<uint64_t>(aicNum) * s1BaseSize * PKI_WS_DOUBLE * PKI_WS_DOUBLE *
+                                         PKI_TOPK_MAX_SIZE * PKI_SCORE_T_SIZE_B32,
+                                     32);
+    tilingData_.set_wsOffLdScore(offset);
+    offset += ldScoreSize;
+
+    // LD param: aicNum × s1BaseSize × 2 × LD_PARAM_NUM × sizeof(int64_t)
+    uint64_t ldIdxSize =
+        RoundUp64(static_cast<uint64_t>(aicNum) * s1BaseSize * PKI_WS_DOUBLE * PKI_LD_PARAM_NUM * sizeof(int64_t), 32);
+    tilingData_.set_wsOffLdIdx(offset);
+    offset += ldIdxSize;
+
+    workspaceSize = offset;
+#if PKI_WS_ARCH_BRANCH
+    // 日志追加 npuArch 与两个 arch 公式的分项尺寸, 使"A5 是否欠配"可在
+    // host 日志上直接对拍(scoreGm22=arch22 项 / scoreGm35=arch35 项 / scoreGm=实取)
+    OP_LOGI(context_->GetNodeName(),
+            "PoolKeyIndexer workspace: npuArch=%u, scoreGm=%lu bytes (scoreGm22=%lu bytes, scoreGm35=%lu bytes), "
+            "ldScore=%lu bytes, ldIdx=%lu bytes, total=%lu bytes",
+            static_cast<uint32_t>(info.npuArch), scoreGmSize, scoreGmSize22, scoreGmSize35, ldScoreSize, ldIdxSize,
+            workspaceSize);
+#else
+    OP_LOGI(context_->GetNodeName(),
+            "PoolKeyIndexer workspace: scoreGm=%lu bytes, ldScore=%lu bytes, ldIdx=%lu bytes, total=%lu bytes",
+            scoreGmSize, ldScoreSize, ldIdxSize, workspaceSize);
+#endif
+    return ge::GRAPH_SUCCESS;
+}
+
+void PoolKeyIndexerTiling::SetTilingData(PoolKeyIndexerTilingInfo& info)
+{
+    tilingData_.set_bSize(info.bSize);
+    tilingData_.set_gSize(info.gSize);
+    tilingData_.set_s1Size(info.s1Size);
+    tilingData_.set_s2Size(info.s2Size);
+    tilingData_.set_sparseCount(info.sparseCount);
+    tilingData_.set_topk(info.topk);
+    tilingData_.set_poolSize(info.poolSize);
+    tilingData_.set_maskMode(static_cast<uint32_t>(info.maskMode));
+    // quant_mode: host(-1/0/1) → tpl(0/1/2) via +1 offset, see template_tiling_key.h
+    tilingData_.set_quantMode(static_cast<uint32_t>(info.quantMode + 1));
+    tilingData_.set_returnValue(info.returnValue ? 1 : 0);
+    tilingData_.set_layoutQ(static_cast<uint32_t>(info.layoutQ));
+    tilingData_.set_layoutK(static_cast<uint32_t>(info.layoutK));
+    tilingData_.set_blockSize(info.blockSize);
+    tilingData_.set_maxBlockNumPerBatch(info.maxBlockNumPerBatch);
+    tilingData_.set_keyStride0(info.keyStride0);
+    tilingData_.set_keyDequantScaleStride0(info.keyDequantScaleStride0);
+    // 算子文档公式: S = Q @ K_pool^T * 1/sqrt(headDim), host 侧预计算缩放系数
+    // int8: 中间分数含 2^-10 缩放(fixpipe DEQF16), value 输出按 D4 补偿 2^10,
+    // 与 1/sqrt(headDim) 合并为单常数, AIV 既有后乘点(Muls qkScale)零改动
+    float scale = 1.0f / std::sqrt(static_cast<float>(info.headDim));
+    if (info.quantMode == PKI_QUANT_INT8) {
+        scale *= 1024.0f;
+    }
+    tilingData_.set_qkScale(scale);
+    // 索引输出布局模式: V1 接口(aclnnPoolKeyIndexer)恒为 legacy(与历史版本逐比特
+    // 一致, 模型侧兼容); V2 接口(aclnnPoolKeyIndexerV2)/图模式按 sparse_indices_mode 属性选择
+    tilingData_.set_sparseIndicesMode(info.sparseIndicesMode);
+}
+
+ge::graphStatus PoolKeyIndexerTiling::DoTiling(PoolKeyIndexerTilingInfo* tilingInfo)
+{
+    auto& info = *tilingInfo;
+    info.opName = context_->GetNodeName();
+
+    // Get platform info
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(context_->GetPlatformInfo());
+    info.npuArch = ascendcPlatform.GetCurNpuArch();
+    info.aivNum = ascendcPlatform.GetCoreNumAiv();
+    info.aicNum = ascendcPlatform.GetCoreNumAic();
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, info.ubSize);
+
+    // Parse and validate
+    auto ret = ParseAndCheckParams(info);
+    if (ret != ge::GRAPH_SUCCESS) {
+        return ret;
+    }
+
+    // Compute tiling params
+    ret = CalcTilingParams(info);
+    if (ret != ge::GRAPH_SUCCESS) {
+        return ret;
+    }
+
+    // Compute workspace
+    uint64_t workspaceSize = 0;
+    ret = CalcWorkspaceSize(info, workspaceSize);
+    if (ret != ge::GRAPH_SUCCESS) {
+        return ret;
+    }
+    // GetUserWorkspace() 会跳过系统保留区(GetLibApiWorkSpaceSize), 必须计入
+    // 总 workspace, 否则 kernel 可用空间不足导致 GM 越界
+    workspaceSize += ascendcPlatform.GetLibApiWorkSpaceSize();
+
+    // Set tiling data fields
+    SetTilingData(info);
+
+    // Write tiling data
+    tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());
+    context_->GetRawTilingData()->SetDataSize(tilingData_.GetDataSize());
+
+    // Set workspace size
+    // GE 图模式 workspaces[0] 可能为 SIZE_MAX 哨兵, 必须直接覆写(取 max 会烘焙进图导致溢出/OOM)
+    size_t* workspaces = context_->GetWorkspaceSizes(1);
+    if (workspaces != nullptr) {
+        workspaces[0] = static_cast<size_t>(workspaceSize);
+    }
+
+    // Set tiling key: map runtime attributes to template tiling key values
+    // DT_Q/DT_K: FP16=1, BF16=27, FP8=2, INT8=4 (PKI_TPL_* in template_tiling_key.h;
+    // INT8 取私有码 4 与既有 {1,27,2} 互异)
+    uint32_t tplDtQ = 0;
+    if (info.queryDtype == ge::DT_FLOAT16) {
+        tplDtQ = 1;
+    } else if (info.queryDtype == ge::DT_BF16) {
+        tplDtQ = 27;
+    } else if (info.queryDtype == ge::DT_FLOAT8_E4M3FN) {
+        tplDtQ = 2;
+    } else if (info.queryDtype == ge::DT_INT8) {
+        tplDtQ = 4;
+    }
+    // quant_mode: host(-1/0/1) → tpl(0/1/2) via +1 offset
+    uint32_t tplQuantMode = static_cast<uint32_t>(info.quantMode + 1);
+    uint64_t tilingKey = GET_TPL_TILING_KEY(tplDtQ, tplDtQ, 3U, static_cast<uint32_t>(info.layoutQ),
+                                            static_cast<uint32_t>(info.layoutK), static_cast<uint32_t>(info.maskMode),
+                                            tplQuantMode, static_cast<uint32_t>(info.returnValue ? 1 : 0));
+    context_->SetTilingKey(tilingKey);
+
+    // Set blockDim (1:2 AIC:AIV)
+    uint32_t blockDim = ascendcPlatform.CalcTschBlockDim(info.aivNum, info.aicNum, info.aivNum);
+    context_->SetBlockDim(blockDim);
+    OP_LOGI(info.opName, "PoolKeyIndexer DoTiling: tilingKey=%lu, blockDim=%u, aicNum=%u, aivNum=%u, wsSize=%lu bytes",
+            tilingKey, blockDim, info.aicNum, info.aivNum, workspaceSize);
+    if (info.pageAttention) {
+        OP_LOGI(info.opName, "PoolKeyIndexer PA: keyStride0=%u, blockSize=%u, maxBlkPerBatch=%u, s2Size=%u",
+                info.keyStride0, info.blockSize, info.maxBlockNumPerBatch, info.s2Size);
+    }
+
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingPoolKeyIndexer(gert::TilingContext* context)
+{
+    PoolKeyIndexerTiling tiling(context);
+    PoolKeyIndexerTilingInfo info;
+    return tiling.DoTiling(&info);
+}
+
+// 图模式 compile info 解析回调: te 编译期将平台信息写入 CompileInfo,
+// 框架据此生成 compile info JSON 供 FE 图编译期解析
+static ge::graphStatus TilingPrepareForPoolKeyIndexer(gert::TilingParseContext* context)
+{
+    OP_CHECK_IF(context == nullptr, OP_LOGE("PoolKeyIndexer", "TilingParseContext is nullptr!"),
+                return ge::GRAPH_FAILED);
+    fe::PlatFormInfos* platformInfo = context->GetPlatformInfo();
+    OP_CHECK_IF(platformInfo == nullptr, OP_LOGE(context->GetNodeName(), "TilingParse: platformInfo is nullptr"),
+                return ge::GRAPH_FAILED);
+    auto compileInfoPtr = context->GetCompiledInfo<PoolKeyIndexerCompileInfo>();
+    OP_CHECK_IF(compileInfoPtr == nullptr, OP_LOGE(context->GetNodeName(), "TilingParse: compileInfoPtr is nullptr"),
+                return ge::GRAPH_FAILED);
+
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
+    compileInfoPtr->socVersion = ascendcPlatform.GetSocVersion();
+    compileInfoPtr->npuArch = ascendcPlatform.GetCurNpuArch();
+    compileInfoPtr->aicNum = ascendcPlatform.GetCoreNumAic();
+    compileInfoPtr->aivNum = ascendcPlatform.GetCoreNumAiv();
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, compileInfoPtr->ubSize);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::L1, compileInfoPtr->l1Size);
+
+    OP_LOGI(context->GetNodeName(),
+            "TilingParse: soc=%d, npuArch=%d, aicNum=%lu, aivNum=%lu, ubSize=%lu bytes, l1Size=%lu bytes",
+            static_cast<int32_t>(compileInfoPtr->socVersion), static_cast<int32_t>(compileInfoPtr->npuArch),
+            compileInfoPtr->aicNum, compileInfoPtr->aivNum, compileInfoPtr->ubSize, compileInfoPtr->l1Size);
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_OPTILING(PoolKeyIndexer)
+    .Tiling(TilingPoolKeyIndexer)
+    .TilingParse<PoolKeyIndexerCompileInfo>(TilingPrepareForPoolKeyIndexer);
+
+// 注册宏自 tiling.h 迁入: 结构体被 PoolKeyIndexerV2 复用, 留在头文件会在
+// 多个 TU 内对同名 op 重复注册
+REGISTER_TILING_DATA_CLASS(PoolKeyIndexer, PoolKeyIndexerTilingData)
+
+} // namespace optiling
